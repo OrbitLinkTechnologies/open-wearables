@@ -32,9 +32,10 @@ from app.constants.devices_map.device_types import APPLE_SOURCE_APP_PREFIX, is_a
 from app.constants.series_types.workout_detail_stats import WORKOUT_DETAIL_STATS
 from app.database import DbSession
 from app.integrations.rollup_queue import mark_dirty_days
-from app.models import DataSource, EventRecord, EventRecordAggregate, SleepDetails, WorkoutDetails
+from app.models import DataSource, EventRecord, EventRecordAggregate, HealthScore, SleepDetails, WorkoutDetails
 from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
+from app.repositories.health_score_repository import HealthScoreRepository
 from app.repositories.local_day import utc_midnight
 from app.repositories.repositories import (
     CrudRepository,
@@ -66,6 +67,10 @@ def _nap_condition(is_nap: bool) -> ColumnElement[bool]:
     """Match sleep records by nap flag; a missing detail row or NULL flag counts as main sleep."""
     flagged_nap = EventRecord.sleep_detail.has(SleepDetails.is_nap.is_(True))
     return flagged_nap if is_nap else ~flagged_nap
+
+
+# Categories a bulk insert matches on external_id before the time window
+_EXTERNAL_ID_CATEGORIES = frozenset({EventCategory.WORKOUT, EventCategory.SLEEP})
 
 
 # What the user's other devices recorded inside a sleep, for the series the sleep's own device has no value of:
@@ -173,17 +178,93 @@ class EventRecordRepository(
         creation_data["data_source_id"] = data_source_id
         return data_source_id, provider, self.model(**creation_data)
 
-    def _fetch_existing(self, db_session: DbSession, data_source_id: UUID, creation: EventRecord) -> EventRecord | None:
+    def _fetch_existing(
+        self, db_session: DbSession, data_source_id: UUID, start: datetime, end: datetime
+    ) -> EventRecord | None:
         return (
             db_session.query(self.model)
             .filter(
                 self.model.data_source_id == data_source_id,
                 self.model.category != EventCategory.MEAL,
-                self.model.start_datetime == creation.start_datetime,
-                self.model.end_datetime == creation.end_datetime,
+                self.model.start_datetime == start,
+                self.model.end_datetime == end,
             )
             .one_or_none()
         )
+
+    def _external_key(self, creator: EventRecordCreate) -> tuple[UUID, str, str, str] | None:
+        """The user, provider, category and external_id that identify a workout or sleep across deliveries."""
+        if creator.category not in _EXTERNAL_ID_CATEGORIES or not creator.external_id or not creator.user_id:
+            return None
+        provider = self.data_source_repo.provider_of(creator).value
+        return creator.user_id, provider, creator.category, creator.external_id
+
+    def _fetch_by_external_id(
+        self, db_session: DbSession, creators: list[EventRecordCreate]
+    ) -> dict[UUID, EventRecord]:
+        """Creator id -> newest stored record of its user, provider and category with its external_id, in one query."""
+        keys = {key: creator.id for creator in creators if (key := self._external_key(creator))}
+        if not keys:
+            return {}
+        source_ids = select(DataSource.id).where(
+            DataSource.user_id.in_({user_id for user_id, _, _, _ in keys}),
+            DataSource.provider.in_({provider for _, provider, _, _ in keys}),
+        )
+        rows = (
+            db_session.query(self.model, DataSource.user_id, DataSource.provider)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .filter(
+                self.model.data_source_id.in_(source_ids.scalar_subquery()),
+                self.model.category.in_({category for _, _, category, _ in keys}),
+                self.model.external_id.in_({external_id for _, _, _, external_id in keys}),
+            )
+            .order_by(self.model.created_at.desc())
+        )
+        found: dict[UUID, EventRecord] = {}
+        for record, user_id, provider in rows:
+            if creator_id := keys.get((user_id, provider, record.category, record.external_id)):
+                found.setdefault(creator_id, record)
+        return found
+
+    def _refresh_from(
+        self, db_session: DbSession, record: EventRecord, creator: EventRecordCreate
+    ) -> EventRecord | None:
+        """Update a stored workout or sleep to the newest delivery's times and type.
+
+        If another copy already holds those times, that copy is returned instead. If a record under another
+        external_id holds them, the delivery is not stored, like an insert that conflicts: None.
+        """
+        fields = ("type", "duration_seconds", "start_datetime", "end_datetime", "zone_offset")
+        updates = {field: value for field in fields if (value := getattr(creator, field)) is not None}
+        if all(getattr(record, field) == value for field, value in updates.items()):
+            return record
+        old_end = record.end_datetime
+        old_days = local_days(record.data_source_id, record.start_datetime, record.end_datetime, record.zone_offset)
+        nested = db_session.begin_nested()
+        try:
+            for field, value in updates.items():
+                setattr(record, field, value)
+            db_session.flush()
+            nested.commit()
+        except IntegrityError:
+            nested.rollback()
+            db_session.refresh(record)
+            holder = self._fetch_existing(
+                db_session, record.data_source_id, creator.start_datetime, creator.end_datetime
+            )
+            return holder if holder is not None and holder.external_id == record.external_id else None
+        if record.category == EventCategory.SLEEP and record.end_datetime != old_end:
+            # The provider's sleep score sits at the night's end, so the one at the old end would stay as a second
+            HealthScoreRepository(HealthScore).drop_provider_sleep_score(db_session, record.data_source_id, old_end)
+        self._record_coverage(db_session, [(creator, self.data_source_repo.provider_of(creator))])
+        mark_dirty_days(
+            db_session,
+            [
+                *old_days,
+                *local_days(record.data_source_id, record.start_datetime, record.end_datetime, record.zone_offset),
+            ],
+        )
+        return record
 
     def get_by_external_ids(
         self, db_session: DbSession, user_id: UUID, external_ids: Iterable[str], provider: str | None = None
@@ -200,6 +281,24 @@ class EventRecordRepository(
         if provider is not None:
             query = query.filter(DataSource.provider == provider)
         return {record.external_id: record for record in query if record.external_id}
+
+    def sleep_windows(
+        self, db_session: DbSession, user_id: UUID, start: datetime, end: datetime, provider: str
+    ) -> list[tuple[datetime, datetime]]:
+        """Start and end of the user's sleep sessions from this provider that overlap [start, end]."""
+        rows = (
+            db_session.query(self.model.start_datetime, self.model.end_datetime)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.provider == provider,
+                self.model.category == EventCategory.SLEEP,
+                self.model.start_datetime < end,
+                self.model.end_datetime > start,
+            )
+            .all()
+        )
+        return [(row.start_datetime, row.end_datetime) for row in rows]
 
     def main_sleep_ended_before(
         self, db_session: DbSession, user_id: UUID, at: datetime, within: timedelta, provider: str
@@ -282,6 +381,15 @@ class EventRecordRepository(
         return len(deleted)
 
     def create(self, db_session: DbSession, creator: EventRecordCreate) -> EventRecord:
+        if existing := self._fetch_by_external_id(db_session, [creator]).get(creator.id):
+            record = self._refresh_from(db_session, existing, creator)
+            db_session.commit()
+            if record is None:
+                # Like an insert that conflicts, the record holding those times stands for the delivery
+                record = self._fetch_existing(
+                    db_session, existing.data_source_id, creator.start_datetime, creator.end_datetime
+                )
+            return record or existing
         data_source_id, provider, creation = self._build_creation(db_session, creator)
         try:
             db_session.add(creation)
@@ -295,7 +403,9 @@ class EventRecordRepository(
             return creation
         except IntegrityError:
             db_session.rollback()
-            if existing := self._fetch_existing(db_session, data_source_id, creation):
+            if existing := self._fetch_by_external_id(db_session, [creator]).get(creator.id) or self._fetch_existing(
+                db_session, data_source_id, creation.start_datetime, creation.end_datetime
+            ):
                 return existing
             raise
 
@@ -313,7 +423,9 @@ class EventRecordRepository(
             nested.commit()
         except IntegrityError:
             nested.rollback()
-            if existing := self._fetch_existing(db_session, data_source_id, creation):
+            if existing := self._fetch_existing(
+                db_session, data_source_id, creation.start_datetime, creation.end_datetime
+            ):
                 return existing
             raise
         self._record_coverage(db_session, [(creator, provider)])
@@ -353,14 +465,31 @@ class EventRecordRepository(
         self,
         db_session: DbSession,
         creators: list[EventRecordCreate],
-    ) -> list[UUID]:
-        """Insert non-meal records, skipping existing ones. Meals go through bulk_upsert_meals."""
-        if not creators:
-            return []
+    ) -> dict[UUID, UUID]:
+        """Insert non-meal records, skipping existing ones. Meals go through bulk_upsert_meals.
 
-        values_list = self._resolve_values(db_session, creators)
-        if not values_list:
-            return []
+        Returns creator id -> stored record id, for the records inserted and the ones matched on external_id.
+        """
+        if not creators:
+            return {}
+
+        # Several deliveries of one workout or sleep in a batch: the last stands for all, the earlier ones map to it
+        latest = {key: creator.id for creator in creators if (key := self._external_key(creator))}
+        copies = {
+            creator.id: latest[key]
+            for creator in creators
+            if (key := self._external_key(creator)) and latest[key] != creator.id
+        }
+        creators = [creator for creator in creators if creator.id not in copies]
+
+        # Records already stored under their external_id take the newest delivery instead of inserting
+        creators_by_id = {creator.id: creator for creator in creators}
+        refreshed = {
+            creator_id: self._refresh_from(db_session, record, creators_by_id[creator_id])
+            for creator_id, record in self._fetch_by_external_id(db_session, creators).items()
+        }
+        stored = {creator_id: record.id for creator_id, record in refreshed.items() if record is not None}
+        values_list = self._resolve_values(db_session, [c for c in creators if c.id not in refreshed])
 
         # Batch insert with ON CONFLICT DO NOTHING
         # Chunk to stay under PostgreSQL's 65535 parameter limit (10 params/row → max ~6553 rows)
@@ -395,7 +524,8 @@ class EventRecordRepository(
         )
         # NOTE: Caller should commit - allows batching multiple operations
 
-        return list(inserted_ids)
+        stored |= {record_id: record_id for record_id in inserted_ids}
+        return stored | {copy: stored[last] for copy, last in copies.items() if last in stored}
 
     @staticmethod
     def _record_coverage(db_session: DbSession, records: list[tuple[EventRecordCreate, ProviderName]]) -> None:
@@ -607,7 +737,7 @@ class EventRecordRepository(
         if not query_params.cursor and query_params.offset:
             query = query.offset(query_params.offset)
 
-        return query.limit(limit + 1).all(), total_count  # ty:ignore[invalid-return-type]
+        return query.limit(limit + 1).all(), total_count  # ty:ignore[invalid-explicit-return]
 
     def get_workout_totals(
         self,
@@ -1290,7 +1420,7 @@ class EventRecordRepository(
         local_end = cast(
             func.timezone("UTC", EventRecord.end_datetime)
             + cast(func.coalesce(EventRecord.zone_offset, "+00:00"), Interval),
-            Date,
+            Date(),
         )
         rows = (
             db_session.query(
@@ -1533,6 +1663,55 @@ class EventRecordRepository(
             .options(selectinload(self.model.sleep_detail))
             .filter(*filters)
             .order_by(self.model.start_datetime.desc())
+            .with_for_update(of=self.model)
+            .first()
+        )
+
+    def claim_sleep_stored_without_id(self, db_session: DbSession, user_id: UUID, record: EventRecordCreate) -> None:
+        """Give the record's external_id to the overlapping night of its provider stored without one.
+
+        For a provider keeping one sleep per date (Polar), an overlapping night is this one, moved or not. Nights
+        stored before Polar sleep carried an id, by an old pod during a deploy, or without stages by
+        dedupe_polar_sleep have none. Flushed, so the external_id lookup of the save that follows finds it
+        and replaces that night.
+        """
+        stored = self.find_adjacent_sleep_record(
+            db_session,
+            user_id,
+            record.start_datetime,
+            record.end_datetime,
+            0,
+            source=record.source,
+            provider=record.provider,
+        )
+        if stored is not None and stored.external_id is None:
+            stored.external_id = record.external_id
+            db_session.flush()
+
+    def find_sleep_by_external_id(
+        self, db_session: DbSession, user_id: UUID, provider: str, external_id: str, start_time: datetime
+    ) -> EventRecord | None:
+        """The user's sleep session from this provider stored under external_id, wherever it sits now.
+
+        Of several, the one starting closest to start_time. Locks the id until commit, so a concurrent
+        first delivery waits for this one's insert instead of storing a second night.
+        """
+        db_session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"sleep:{user_id}:{provider}:{external_id}"},
+        )
+        return (
+            db_session.query(self.model)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .options(selectinload(self.model.sleep_detail))
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.provider == provider,
+                self.model.category == EventCategory.SLEEP,
+                self.model.type == "sleep_session",
+                self.model.external_id == external_id,
+            )
+            .order_by(func.abs(func.extract("epoch", self.model.start_datetime - start_time)))
             .with_for_update(of=self.model)
             .first()
         )
